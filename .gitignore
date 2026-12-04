@@ -1,0 +1,14 @@
+backend/.venv/
+backend/.auth/
+backend/__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+android/.kotlin/
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+*.apk
+*.aab
+.DS_Store
