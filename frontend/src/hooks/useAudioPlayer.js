@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, formatArtists } from "../api/client";
 import { applyArtworkPalette } from "../utils/palette";
 
+const IS_HOSTED_API = Boolean((import.meta.env.VITE_API_BASE_URL || "").trim());
+const PROXY_START_TIMEOUT_MS = 2500;
+
 let ytApiPromise = null;
 
 function loadYouTubeIframeAPI() {
@@ -30,6 +33,8 @@ export function useAudioPlayer({ onTrackPlayed }) {
   const embedContainerRef = useRef(null);
   const pollTimerRef = useRef(null);
   const proxyUnavailableRef = useRef(false);
+  const proxyTimeoutRef = useRef(null);
+  const activeTrackIdRef = useRef(null);
 
   const [queue, setQueue] = useState([]);
   const [queueIndex, setQueueIndex] = useState(-1);
@@ -41,8 +46,8 @@ export function useAudioPlayer({ onTrackPlayed }) {
   const [muted, setMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState("off"); // off | all | one
-  const [engine, setEngine] = useState("proxy"); // proxy | embed
-  const [preferredEngine, setPreferredEngine] = useState("auto"); // auto | embed
+  const [engine, setEngine] = useState(() => (IS_HOSTED_API ? "embed" : "proxy")); // proxy | embed
+  const [preferredEngine, setPreferredEngine] = useState(() => (IS_HOSTED_API ? "embed" : "auto")); // auto | embed
   const [statusMessage, setStatusMessage] = useState("");
 
   const currentTrack = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
@@ -76,6 +81,19 @@ export function useAudioPlayer({ onTrackPlayed }) {
     }
   }, []);
 
+  const clearProxyTimeout = useCallback(() => {
+    if (proxyTimeoutRef.current) {
+      clearTimeout(proxyTimeoutRef.current);
+      proxyTimeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (IS_HOSTED_API) {
+      loadYouTubeIframeAPI().catch(() => {});
+    }
+  }, []);
+
   const pauseEmbed = useCallback(() => {
     stopEmbedPolling();
     try {
@@ -86,19 +104,20 @@ export function useAudioPlayer({ onTrackPlayed }) {
   }, [stopEmbedPolling]);
 
   const pauseProxy = useCallback(() => {
+    clearProxyTimeout();
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
     }
-  }, []);
+  }, [clearProxyTimeout]);
 
   const startEmbedPlayback = useCallback(
-    async (track) => {
+    async (track, notice = "") => {
       if (!track?.videoId) return;
       pauseProxy();
       setEngine("embed");
       setIsBuffering(true);
-      setStatusMessage("Playing via YouTube Embed fallback");
+      setStatusMessage(notice);
 
       try {
         const YT = await loadYouTubeIframeAPI();
@@ -180,9 +199,49 @@ export function useAudioPlayer({ onTrackPlayed }) {
     [pauseProxy, stopEmbedPolling]
   );
 
+  const startProxyPlayback = useCallback(
+    async (track) => {
+      if (!track?.videoId) return;
+      pauseEmbed();
+      clearProxyTimeout();
+      setEngine("proxy");
+      setIsBuffering(true);
+      setStatusMessage("");
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      const requestedId = track.videoId;
+      proxyTimeoutRef.current = setTimeout(() => {
+        if (activeTrackIdRef.current !== requestedId || stateRef.current.engine !== "proxy") return;
+        proxyUnavailableRef.current = true;
+        audio.pause();
+        audio.src = "";
+        startEmbedPlayback(track, "Switched to YouTube Embed (stream timed out)");
+      }, PROXY_START_TIMEOUT_MS);
+
+      audio.src = api.streamUrl(requestedId);
+      audio.volume = stateRef.current.muted ? 0 : stateRef.current.volume;
+      try {
+        await audio.play();
+        if (activeTrackIdRef.current !== requestedId) return;
+        clearProxyTimeout();
+        setIsPlaying(true);
+        setIsBuffering(false);
+      } catch (err) {
+        if (err?.name === "AbortError" || activeTrackIdRef.current !== requestedId) return;
+        clearProxyTimeout();
+        proxyUnavailableRef.current = true;
+        await startEmbedPlayback(track, "Playing via YouTube Embed fallback");
+      }
+    },
+    [clearProxyTimeout, pauseEmbed, startEmbedPlayback]
+  );
+
   const loadAndPlayTrack = useCallback(
     async (track) => {
       if (!track?.videoId) return;
+      activeTrackIdRef.current = track.videoId;
+      clearProxyTimeout();
       setCurrentTime(0);
       setDuration(track.durationSeconds || 0);
       setStatusMessage("");
@@ -196,26 +255,9 @@ export function useAudioPlayer({ onTrackPlayed }) {
         return;
       }
 
-      pauseEmbed();
-      setEngine("proxy");
-      setIsBuffering(true);
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      audio.src = api.streamUrl(track.videoId);
-      audio.volume = stateRef.current.muted ? 0 : stateRef.current.volume;
-      try {
-        await audio.play();
-        setIsPlaying(true);
-        setIsBuffering(false);
-      } catch (err) {
-        // Ignore rapid track-switch aborts; fall back to YouTube embed on real playback errors
-        if (err?.name === "AbortError") return;
-        proxyUnavailableRef.current = true;
-        await startEmbedPlayback(track);
-      }
+      await startProxyPlayback(track);
     },
-    [onTrackPlayed, pauseEmbed, startEmbedPlayback]
+    [clearProxyTimeout, onTrackPlayed, startEmbedPlayback, startProxyPlayback]
   );
 
   const handleEndedRef = useRef(null);
@@ -309,6 +351,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
     };
     const onPlay = () => {
       if (stateRef.current.engine === "proxy") {
+        clearProxyTimeout();
         setIsPlaying(true);
         setIsBuffering(false);
       }
@@ -322,7 +365,10 @@ export function useAudioPlayer({ onTrackPlayed }) {
       if (stateRef.current.engine === "proxy") setIsBuffering(true);
     };
     const onCanPlay = () => {
-      if (stateRef.current.engine === "proxy") setIsBuffering(false);
+      if (stateRef.current.engine === "proxy") {
+        clearProxyTimeout();
+        setIsBuffering(false);
+      }
     };
     const onEnded = () => {
       if (stateRef.current.engine === "proxy") {
@@ -331,8 +377,9 @@ export function useAudioPlayer({ onTrackPlayed }) {
     };
     const onError = () => {
       if (stateRef.current.engine === "proxy" && stateRef.current.currentTrack) {
+        clearProxyTimeout();
         proxyUnavailableRef.current = true;
-        startEmbedPlayback(stateRef.current.currentTrack);
+        startEmbedPlayback(stateRef.current.currentTrack, "Playing via YouTube Embed fallback");
       }
     };
 
@@ -347,6 +394,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
     audio.addEventListener("error", onError);
 
     return () => {
+      clearProxyTimeout();
       stopEmbedPolling();
       audio.pause();
       audio.src = "";
@@ -360,7 +408,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [startEmbedPlayback, stopEmbedPolling]);
+  }, [clearProxyTimeout, startEmbedPlayback, stopEmbedPolling]);
 
   const playTrack = useCallback(
     async (track, trackList = null) => {
@@ -508,23 +556,10 @@ export function useAudioPlayer({ onTrackPlayed }) {
         await startEmbedPlayback(cur);
       } else {
         proxyUnavailableRef.current = false;
-        pauseEmbed();
-        setEngine("proxy");
-        const audio = audioRef.current;
-        if (audio) {
-          audio.src = api.streamUrl(cur.videoId);
-          audio.volume = stateRef.current.muted ? 0 : stateRef.current.volume;
-          try {
-            await audio.play();
-            setIsPlaying(true);
-            setStatusMessage("");
-          } catch {
-            await startEmbedPlayback(cur);
-          }
-        }
+        await startProxyPlayback(cur);
       }
     },
-    [pauseEmbed, startEmbedPlayback]
+    [startEmbedPlayback, startProxyPlayback]
   );
 
   // Sync Media Session API for OS media keys
