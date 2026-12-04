@@ -90,8 +90,20 @@ class ApiClient(initialBaseUrl: String) {
   suspend fun getWatch(videoId: String, radio: Boolean = true, limit: Int = 25): WatchResponse =
     get("/api/watch?video_id=${enc(videoId)}&radio=$radio&limit=$limit")
 
-  suspend fun getLyrics(videoId: String): LyricsResponse =
-    get("/api/lyrics/${enc(videoId)}")
+  suspend fun getLyrics(
+    videoId: String,
+    title: String? = null,
+    artist: String? = null,
+    durationSeconds: Int? = null,
+  ): LyricsResponse {
+    val qs = buildList {
+      if (!title.isNullOrBlank()) add("title=${enc(title)}")
+      if (!artist.isNullOrBlank()) add("artist=${enc(artist)}")
+      if (durationSeconds != null && durationSeconds > 0) add("duration=$durationSeconds")
+    }
+    val suffix = if (qs.isEmpty()) "" else "?${qs.joinToString("&")}"
+    return get("/api/lyrics/${enc(videoId)}$suffix")
+  }
 
   suspend fun getLibrary(): LibraryResponse = get("/api/library")
 

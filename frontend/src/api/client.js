@@ -71,8 +71,14 @@ export const api = {
     if (playlistId) qs.set("playlist_id", playlistId);
     return request(`/watch?${qs.toString()}`);
   },
-  getLyrics: (videoId) =>
-    request(`/lyrics/${encodeURIComponent(videoId)}`),
+  getLyrics: (videoId, meta = null) => {
+    const qs = new URLSearchParams();
+    if (meta?.title) qs.set("title", meta.title);
+    if (meta?.artist) qs.set("artist", meta.artist);
+    if (meta?.durationSeconds) qs.set("duration", String(Math.round(meta.durationSeconds)));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request(`/lyrics/${encodeURIComponent(videoId)}${suffix}`);
+  },
 
   getLibrary: () => request("/library"),
   rateSong: (videoId, rating) =>

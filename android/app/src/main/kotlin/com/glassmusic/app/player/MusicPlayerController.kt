@@ -68,6 +68,17 @@ class MusicPlayerController(
   private var progressJob: Job? = null
   private var lyricsJob: Job? = null
   private var paletteJob: Job? = null
+  private var streamLoadJob: Job? = null
+
+  @Volatile
+  private var preferDirectFallback: Boolean = false
+  private var currentUsedProxy: Boolean = false
+  private var fallbackAttemptedVideoId: String? = null
+
+  fun resetStreamFallback() {
+    preferDirectFallback = false
+    fallbackAttemptedVideoId = null
+  }
 
   init {
     connectSession()
@@ -109,6 +120,14 @@ class MusicPlayerController(
     }
 
     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+      val current = _state.value.currentTrack
+      val vid = current?.videoId
+      if (currentUsedProxy && !vid.isNullOrBlank() && fallbackAttemptedVideoId != vid) {
+        fallbackAttemptedVideoId = vid
+        preferDirectFallback = true
+        playWithDirectFallback(current, vid)
+        return
+      }
       _state.update {
         it.copy(
           isPlaying = false,
@@ -309,9 +328,48 @@ class MusicPlayerController(
     }
   }
 
+  private fun buildExoItem(track: MediaItem, videoId: String, streamUri: String): ExoMediaItem {
+    val metadata = MediaMetadata.Builder()
+      .setTitle(track.title)
+      .setArtist(track.displaySubtitle())
+      .setAlbumTitle(track.album?.name ?: "YouTube Music")
+      .setArtworkUri(track.thumbnail?.let(Uri::parse))
+      .build()
+
+    return ExoMediaItem.Builder()
+      .setMediaId(videoId)
+      .setUri(streamUri)
+      .setMediaMetadata(metadata)
+      .build()
+  }
+
+  private fun startExoMedia(mediaItem: ExoMediaItem, usedProxy: Boolean) {
+    currentUsedProxy = usedProxy
+    mediaController?.let { controller ->
+      controller.setMediaItem(mediaItem)
+      controller.prepare()
+      controller.play()
+    }
+  }
+
+  private fun playWithDirectFallback(track: MediaItem, videoId: String) {
+    streamLoadJob?.cancel()
+    streamLoadJob = scope.launch {
+      _state.update { it.copy(isBuffering = true, errorMessage = null) }
+      val directUrl = YouTubeStreamResolver.resolveDirectAudioUrl(videoId)
+      if (!directUrl.isNullOrBlank()) {
+        startExoMedia(buildExoItem(track, videoId, directUrl), usedProxy = false)
+      } else {
+        startExoMedia(buildExoItem(track, videoId, api.streamUrl(videoId)), usedProxy = false)
+      }
+    }
+  }
+
   private fun loadAndPlay(track: MediaItem) {
     val videoId = track.videoId ?: return
     val durationGuessMs = (track.durationSeconds ?: 0) * 1000L
+    streamLoadJob?.cancel()
+    fallbackAttemptedVideoId = null
     _state.update {
       it.copy(
         currentTrack = track,
@@ -324,34 +382,28 @@ class MusicPlayerController(
     }
     onTrackStarted(track)
 
-    val metadata = MediaMetadata.Builder()
-      .setTitle(track.title)
-      .setArtist(track.displaySubtitle())
-      .setAlbumTitle(track.album?.name ?: "YouTube Music")
-      .setArtworkUri(track.thumbnail?.let(Uri::parse))
-      .build()
-
-    val mediaItem = ExoMediaItem.Builder()
-      .setMediaId(videoId)
-      .setUri(api.streamUrl(videoId))
-      .setMediaMetadata(metadata)
-      .build()
-
-    mediaController?.let { controller ->
-      controller.setMediaItem(mediaItem)
-      controller.prepare()
-      controller.play()
+    if (preferDirectFallback) {
+      playWithDirectFallback(track, videoId)
+    } else {
+      startExoMedia(buildExoItem(track, videoId, api.streamUrl(videoId)), usedProxy = true)
     }
 
-    fetchLyrics(videoId)
+    fetchLyrics(track, videoId)
     extractAdaptivePalette(track.thumbnail)
   }
 
-  private fun fetchLyrics(videoId: String) {
+  private fun fetchLyrics(track: MediaItem, videoId: String) {
     lyricsJob?.cancel()
     lyricsJob = scope.launch {
       _state.update { it.copy(lyricsLoading = true) }
-      runCatching { api.getLyrics(videoId) }
+      runCatching {
+        api.getLyrics(
+          videoId = videoId,
+          title = track.title,
+          artist = track.displaySubtitle(),
+          durationSeconds = track.durationSeconds,
+        )
+      }
         .onSuccess { res -> _state.update { it.copy(lyrics = res, lyricsLoading = false) } }
         .onFailure { _state.update { it.copy(lyrics = null, lyricsLoading = false) } }
     }
@@ -394,6 +446,7 @@ class MusicPlayerController(
   }
 
   fun release() {
+    streamLoadJob?.cancel()
     progressJob?.cancel()
     lyricsJob?.cancel()
     paletteJob?.cancel()

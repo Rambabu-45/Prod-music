@@ -60,7 +60,11 @@ export default function NowPlayingOverlay({
     let cancelled = false;
     setLyricsLoading(true);
     api
-      .getLyrics(currentTrack.videoId)
+      .getLyrics(currentTrack.videoId, {
+        title: currentTrack.title,
+        artist: formatArtists(currentTrack.artists, currentTrack.subtitle),
+        durationSeconds: currentTrack.durationSeconds,
+      })
       .then((res) => {
         if (!cancelled) setLyricsData(res);
       })

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.glassmusic.app.data.LocalStore
 import com.glassmusic.app.ui.AppUiState
 import com.glassmusic.app.ui.components.GlassFilterPill
 import com.glassmusic.app.ui.components.LiquidGlassCard
@@ -93,11 +95,19 @@ fun SettingsSheet(
         style = MaterialTheme.typography.titleMedium,
       )
       Text(
-        text = "Use http://10.0.2.2:8000 for Android Emulator, your PC's LAN IP (e.g. http://192.168.1.10:8000) on a phone, or your deployed HTTPS backend URL.",
+        text = "Defaults to the hosted cloud backend (${LocalStore.DEFAULT_BASE_URL}). You can also point to your local PC (http://10.0.2.2:8000 for emulator or LAN IP).",
         style = MaterialTheme.typography.bodyMedium,
       )
 
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        GlassFilterPill(
+          label = "Cloud (Render)",
+          selected = urlDraft == LocalStore.DEFAULT_BASE_URL,
+          onClick = { urlDraft = LocalStore.DEFAULT_BASE_URL },
+        )
         GlassFilterPill(
           label = "Emulator (10.0.2.2)",
           selected = urlDraft == "http://10.0.2.2:8000",

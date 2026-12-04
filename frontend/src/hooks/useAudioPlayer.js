@@ -29,6 +29,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
   const ytPlayerRef = useRef(null);
   const embedContainerRef = useRef(null);
   const pollTimerRef = useRef(null);
+  const proxyUnavailableRef = useRef(false);
 
   const [queue, setQueue] = useState([]);
   const [queueIndex, setQueueIndex] = useState(-1);
@@ -190,7 +191,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
         applyArtworkPalette(track.thumbnail);
       }
 
-      if (stateRef.current.preferredEngine === "embed") {
+      if (stateRef.current.preferredEngine === "embed" || proxyUnavailableRef.current) {
         await startEmbedPlayback(track);
         return;
       }
@@ -210,6 +211,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
       } catch (err) {
         // Ignore rapid track-switch aborts; fall back to YouTube embed on real playback errors
         if (err?.name === "AbortError") return;
+        proxyUnavailableRef.current = true;
         await startEmbedPlayback(track);
       }
     },
@@ -329,6 +331,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
     };
     const onError = () => {
       if (stateRef.current.engine === "proxy" && stateRef.current.currentTrack) {
+        proxyUnavailableRef.current = true;
         startEmbedPlayback(stateRef.current.currentTrack);
       }
     };
@@ -504,6 +507,7 @@ export function useAudioPlayer({ onTrackPlayed }) {
       if (mode === "embed") {
         await startEmbedPlayback(cur);
       } else {
+        proxyUnavailableRef.current = false;
         pauseEmbed();
         setEngine("proxy");
         const audio = audioRef.current;

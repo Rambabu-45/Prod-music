@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
 
+import requests
 import ytmusicapi
 from ytmusicapi import OAuthCredentials, YTMusic
 
@@ -30,6 +32,104 @@ def _best_thumb(thumbnails: list[dict[str, Any]] | None) -> str | None:
         base = url.split("=w")[0]
         return f"{base}=w544-h544-l90-rj"
     return url
+
+
+_LRC_PATTERN = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\](.*)")
+
+
+def _fetch_oembed_meta(video_id: str) -> tuple[str | None, str | None]:
+    """Fetch public YouTube oEmbed track title and channel/artist cleanly."""
+    try:
+        resp = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return None, None
+        data = resp.json()
+        title = (data.get("title") or "").strip() or None
+        author = (data.get("author_name") or "").strip()
+        if author.endswith(" - Topic"):
+            author = author[:-8].strip()
+        return title, (author or None)
+    except Exception:
+        return None, None
+
+
+def _parse_lrc_lines(synced_lrc: str) -> list[dict[str, Any]]:
+    """Convert `[mm:ss.xx] line` LRC text into millisecond-indexed lyric lines."""
+    entries: list[tuple[int, str]] = []
+    for raw_line in synced_lrc.splitlines():
+        match = _LRC_PATTERN.match(raw_line.strip())
+        if not match:
+            continue
+        mins = int(match.group(1))
+        secs = int(match.group(2))
+        frac = (match.group(3) or "0").ljust(3, "0")[:3]
+        start_ms = (mins * 60 + secs) * 1000 + int(frac)
+        text = match.group(4).strip()
+        if text:
+            entries.append((start_ms, text))
+    lines: list[dict[str, Any]] = []
+    for idx, (start_ms, text) in enumerate(entries):
+        end_ms = entries[idx + 1][0] if idx + 1 < len(entries) else start_ms + 4000
+        lines.append({"text": text, "startTimeMs": start_ms, "endTimeMs": end_ms})
+    return lines
+
+
+def _fetch_lrclib_lyrics(
+    title: str | None, artist: str | None, duration_seconds: int | None
+) -> dict[str, Any] | None:
+    """Resolve synced or plain lyrics from LRCLIB when YouTube Music /next is gated."""
+    if not title:
+        return None
+    try:
+        data: dict[str, Any] | None = None
+        if artist:
+            params: dict[str, Any] = {"track_name": title, "artist_name": artist}
+            if duration_seconds:
+                params["duration"] = duration_seconds
+            resp = requests.get("https://lrclib.net/api/get", params=params, timeout=8)
+            if resp.status_code == 200:
+                candidate = resp.json()
+                if isinstance(candidate, dict) and (candidate.get("syncedLyrics") or candidate.get("plainLyrics")):
+                    data = candidate
+        if data is None:
+            query = f"{artist} {title}".strip() if artist else title
+            resp = requests.get("https://lrclib.net/api/search", params={"q": query}, timeout=8)
+            if resp.status_code == 200:
+                results = resp.json()
+                if isinstance(results, list):
+                    for item in results:
+                        if isinstance(item, dict) and (item.get("syncedLyrics") or item.get("plainLyrics")):
+                            data = item
+                            break
+        if not data:
+            return None
+        synced = data.get("syncedLyrics")
+        plain = data.get("plainLyrics")
+        if isinstance(synced, str) and synced.strip():
+            lines = _parse_lrc_lines(synced)
+            if lines:
+                return {
+                    "available": True,
+                    "hasTimestamps": True,
+                    "lines": lines,
+                    "text": plain,
+                    "source": "LRCLIB",
+                }
+        if isinstance(plain, str) and plain.strip():
+            return {
+                "available": True,
+                "hasTimestamps": False,
+                "lines": [{"text": ln, "startTimeMs": None, "endTimeMs": None} for ln in plain.splitlines()],
+                "text": plain,
+                "source": "LRCLIB",
+            }
+    except Exception:
+        return None
+    return None
 
 
 def _norm_artists(artists: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -439,67 +539,105 @@ class YTMusicService:
         shuffle: bool = False,
         limit: int = 25,
     ) -> dict[str, Any]:
-        raw = self.client.get_watch_playlist(
-            videoId=video_id,
-            playlistId=playlist_id,
-            radio=radio,
-            shuffle=shuffle,
-            limit=limit,
-        )
-        return {
-            "playlistId": raw.get("playlistId"),
-            "lyricsId": raw.get("lyrics"),
-            "tracks": _norm_list(raw.get("tracks")),
-        }
-
-    def get_lyrics_for_track(self, video_id: str) -> dict[str, Any]:
-        watch = self.client.get_watch_playlist(videoId=video_id, limit=1)
-        lyrics_id = watch.get("lyrics")
-        if not lyrics_id:
-            return {"available": False, "hasTimestamps": False, "lines": [], "text": None, "source": None}
-
         try:
-            raw = self.client.get_lyrics(lyrics_id, timestamps=True)
-        except TypeError:
-            raw = self.client.get_lyrics(lyrics_id)
+            raw = self.client.get_watch_playlist(
+                videoId=video_id,
+                playlistId=playlist_id,
+                radio=radio,
+                shuffle=shuffle,
+                limit=limit,
+            )
+            return {
+                "playlistId": raw.get("playlistId"),
+                "lyricsId": raw.get("lyrics"),
+                "tracks": _norm_list(raw.get("tracks")),
+            }
+        except Exception:
+            fallback_tracks: list[dict[str, Any]] = []
+            if playlist_id and not playlist_id.startswith("RDAMVM"):
+                try:
+                    fallback_tracks = self.get_playlist(playlist_id, limit=limit).get("tracks") or []
+                except Exception:
+                    fallback_tracks = []
+            if not fallback_tracks and video_id:
+                title, artist = _fetch_oembed_meta(video_id)
+                query = f"{artist or ''} {title or ''}".strip()
+                if query:
+                    try:
+                        search_res = self.search(query=query, filter_type="songs", limit=limit)
+                        fallback_tracks = [t for t in search_res.get("results", []) if t.get("videoId")]
+                    except Exception:
+                        fallback_tracks = []
+            return {
+                "playlistId": playlist_id,
+                "lyricsId": None,
+                "tracks": fallback_tracks,
+            }
 
-        if not raw:
-            return {"available": False, "hasTimestamps": False, "lines": [], "text": None, "source": None}
+    def get_lyrics_for_track(
+        self,
+        video_id: str,
+        title: str | None = None,
+        artist: str | None = None,
+        duration_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        try:
+            watch = self.client.get_watch_playlist(videoId=video_id, limit=1)
+            lyrics_id = watch.get("lyrics")
+            if lyrics_id:
+                try:
+                    raw = self.client.get_lyrics(lyrics_id, timestamps=True)
+                except TypeError:
+                    raw = self.client.get_lyrics(lyrics_id)
+                if raw:
+                    has_ts = bool(raw.get("hasTimestamps"))
+                    lyrics_body = raw.get("lyrics")
+                    lines = []
+                    plain_text = None
 
-        has_ts = bool(raw.get("hasTimestamps"))
-        lyrics_body = raw.get("lyrics")
-        lines = []
-        plain_text = None
+                    if has_ts and isinstance(lyrics_body, list):
+                        for entry in lyrics_body:
+                            if hasattr(entry, "text"):
+                                lines.append(
+                                    {
+                                        "text": entry.text,
+                                        "startTimeMs": getattr(entry, "start_time", 0),
+                                        "endTimeMs": getattr(entry, "end_time", 0),
+                                    }
+                                )
+                            elif isinstance(entry, dict):
+                                lines.append(
+                                    {
+                                        "text": entry.get("text", ""),
+                                        "startTimeMs": entry.get("start_time", entry.get("startTimeMs", 0)),
+                                        "endTimeMs": entry.get("end_time", entry.get("endTimeMs", 0)),
+                                    }
+                                )
+                    elif isinstance(lyrics_body, str):
+                        plain_text = lyrics_body
+                        lines = [{"text": ln, "startTimeMs": None, "endTimeMs": None} for ln in lyrics_body.splitlines()]
 
-        if has_ts and isinstance(lyrics_body, list):
-            for entry in lyrics_body:
-                if hasattr(entry, "text"):
-                    lines.append(
-                        {
-                            "text": entry.text,
-                            "startTimeMs": getattr(entry, "start_time", 0),
-                            "endTimeMs": getattr(entry, "end_time", 0),
+                    if lines:
+                        return {
+                            "available": True,
+                            "hasTimestamps": has_ts and any(l["startTimeMs"] is not None for l in lines),
+                            "lines": lines,
+                            "text": plain_text,
+                            "source": raw.get("source"),
                         }
-                    )
-                elif isinstance(entry, dict):
-                    lines.append(
-                        {
-                            "text": entry.get("text", ""),
-                            "startTimeMs": entry.get("start_time", entry.get("startTimeMs", 0)),
-                            "endTimeMs": entry.get("end_time", entry.get("endTimeMs", 0)),
-                        }
-                    )
-        elif isinstance(lyrics_body, str):
-            plain_text = lyrics_body
-            lines = [{"text": ln, "startTimeMs": None, "endTimeMs": None} for ln in lyrics_body.splitlines()]
+        except Exception:
+            pass
 
-        return {
-            "available": True,
-            "hasTimestamps": has_ts and any(l["startTimeMs"] is not None for l in lines),
-            "lines": lines,
-            "text": plain_text,
-            "source": raw.get("source"),
-        }
+        resolved_title, resolved_artist = title, artist
+        if not resolved_title or not resolved_artist:
+            oe_title, oe_artist = _fetch_oembed_meta(video_id)
+            resolved_title = resolved_title or oe_title
+            resolved_artist = resolved_artist or oe_artist
+        lrclib = _fetch_lrclib_lyrics(resolved_title, resolved_artist, duration_seconds)
+        if lrclib:
+            return lrclib
+
+        return {"available": False, "hasTimestamps": False, "lines": [], "text": None, "source": None}
 
     # Authenticated Library Endpoints
     def _require_auth(self) -> None:

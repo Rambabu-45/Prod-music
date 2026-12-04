@@ -323,6 +323,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     if (clean.isBlank()) return
     localStore.saveBaseUrl(clean)
     api.updateBaseUrl(clean)
+    playerController.resetStreamFallback()
     _ui.update { it.copy(backendUrl = clean, serverConnecting = true, serverStatusText = "Testing...") }
     viewModelScope.launch {
       runCatching { api.health() }

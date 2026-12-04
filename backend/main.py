@@ -198,8 +198,13 @@ async def get_watch(
 
 
 @app.get("/api/lyrics/{video_id}")
-async def get_lyrics(video_id: str) -> dict[str, Any]:
-    return await _run_yt(yt_service.get_lyrics_for_track, video_id)
+async def get_lyrics(
+    video_id: str,
+    title: str | None = Query(default=None),
+    artist: str | None = Query(default=None),
+    duration: int | None = Query(default=None, ge=1),
+) -> dict[str, Any]:
+    return await _run_yt(yt_service.get_lyrics_for_track, video_id, title, artist, duration)
 
 
 @app.get("/api/library")
