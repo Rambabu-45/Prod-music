@@ -12,3 +12,5 @@ android/local.properties
 *.apk
 *.aab
 .DS_Store
+.netlify/
+frontend/.netlify/
